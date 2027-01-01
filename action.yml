@@ -1,0 +1,128 @@
+name: Tesnus API cutoff scanner
+description: Scan source for Shopify, Exchange Online EWS and Zendesk API cutoffs and generate SARIF.
+branding:
+  icon: shield
+  color: orange
+
+inputs:
+  path:
+    description: File or directory to scan relative to the workspace.
+    default: '.'
+  pack:
+    description: Rule pack (all, shopify, ews, zendesk).
+    default: 'all'
+  fail-on:
+    description: Minimum severity that fails the job (critical, high, info, none).
+    default: 'critical'
+  version:
+    description: Exact npm version of tesnus.
+    default: '0.1.0'
+  sarif-file:
+    description: New SARIF report path relative to the workspace.
+    default: 'tesnus.sarif'
+  upload-sarif:
+    description: Set to true to send the report to GitHub Code Scanning.
+    default: 'false'
+  node-version:
+    description: Node.js version for the CLI.
+    default: '22'
+
+outputs:
+  findings-count:
+    description: Total findings.
+    value: ${{ steps.scan.outputs.findings-count }}
+  critical-count:
+    description: Critical findings.
+    value: ${{ steps.scan.outputs.critical-count }}
+  sarif-file:
+    description: Workspace-relative SARIF path.
+    value: ${{ steps.scan.outputs.sarif-file }}
+  exit-code:
+    description: Scan status (0 passed, 1 threshold reached, 2 CLI error).
+    value: ${{ steps.scan.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      with:
+        node-version: ${{ inputs.node-version }}
+
+    - name: Scan and collect reports
+      id: scan
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        SCAN_PATH: ${{ inputs.path }}
+        PACK: ${{ inputs.pack }}
+        FAIL_ON: ${{ inputs.fail-on }}
+        SARIF_FILE: ${{ inputs.sarif-file }}
+      run: |
+        set -euo pipefail
+        [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]] || { echo 'Invalid version' >&2; exit 2; }
+        case "$PACK" in all|shopify|ews|zendesk) ;; *) echo 'Invalid pack' >&2; exit 2 ;; esac
+        case "$FAIL_ON" in critical|high|info|none) ;; *) echo 'Invalid fail-on' >&2; exit 2 ;; esac
+        if [[ -z "$SARIF_FILE" || "$SARIF_FILE" =~ [[:cntrl:]] || "$SARIF_FILE" == /* || "/$SARIF_FILE/" == */../* ]]; then
+          echo 'Invalid sarif-file' >&2
+          exit 2
+        fi
+
+        cd "$GITHUB_WORKSPACE"
+        # Refuse symlinked ancestors before mkdir can follow them out of the checkout.
+        node <<'NODE'
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const file = process.env.SARIF_FILE;
+        if (/[\\:]/.test(file)) throw new Error('Use a workspace-relative path with forward slashes');
+        for (let entry = file; entry !== '.'; entry = path.dirname(entry)) {
+          if (fs.lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
+            throw new Error('Symlinks are not allowed in sarif-file');
+          }
+        }
+        NODE
+        mkdir -p -- "$(dirname -- "$SARIF_FILE")"
+        tmp=$(mktemp -d "$RUNNER_TEMP/tesnus.XXXXXXXX")
+        trap 'rm -rf -- "$tmp"' EXIT
+        # Resolve npm packages outside the checkout, even when scanning a Node project.
+        scan() (
+          cd "$tmp" || exit 2
+          npx --yes "tesnus@${VERSION}" scan --pack "$PACK" --fail-on "$FAIL_ON" --format "$1" -- "$GITHUB_WORKSPACE/$SCAN_PATH"
+        )
+        status=0
+        scan json > "$tmp/report.json" || status=$?
+        if (( status <= 1 )); then
+          scan sarif > "$tmp/report.sarif" || status=$?
+        fi
+        if (( status > 1 )); then
+          printf 'exit-code=%d\n' "$status" >> "$GITHUB_OUTPUT"
+          exit "$status"
+        fi
+
+        REPORT_DIR="$tmp" node <<'NODE'
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const { REPORT_DIR, SARIF_FILE, GITHUB_OUTPUT } = process.env;
+        const { total, critical } = JSON.parse(fs.readFileSync(path.join(REPORT_DIR, 'report.json'), 'utf8')).summary;
+        if (![total, critical].every(Number.isSafeInteger) || critical < 0 || total < critical) {
+          throw new Error('Invalid Tesnus summary');
+        }
+        const sarif = fs.readFileSync(path.join(REPORT_DIR, 'report.sarif'));
+        if (!Array.isArray(JSON.parse(sarif).runs)) throw new Error('Invalid SARIF');
+        fs.writeFileSync(SARIF_FILE, sarif, { flag: 'wx' });
+        fs.appendFileSync(GITHUB_OUTPUT, `findings-count=${total}\ncritical-count=${critical}\nsarif-file=${SARIF_FILE}\n`);
+        console.log(`Tesnus found ${total} findings (${critical} critical).`);
+        NODE
+        printf 'exit-code=%d\n' "$status" >> "$GITHUB_OUTPUT"
+
+    - name: Upload to GitHub Code Scanning
+      if: inputs.upload-sarif == 'true'
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4
+      with:
+        sarif_file: ${{ steps.scan.outputs.sarif-file }}
+
+    - name: Apply severity threshold
+      shell: bash
+      env:
+        EXIT_CODE: ${{ steps.scan.outputs.exit-code }}
+      run: exit "$EXIT_CODE"
